@@ -367,6 +367,13 @@ footer { color: var(--muted); font-size: 12px; display: flex; flex-wrap: wrap; g
     var big = el('div', 'big');
     big.appendChild(el('span', 'chip ' + lv.cls, lv.icon + ' ' + lv.label));
     if (activeView && loop.iteration != null) big.appendChild(el('span', 'chip', '反復 #' + loop.iteration));
+    var totals = data && data.totals;
+    if (totals && typeof totals.runs === 'number' && totals.runs > 0) {
+      var tc = el('span', 'chip', '累計 ' + totals.runs + '回');
+      var since = parseT(totals.since_utc);
+      if (since != null) tc.title = fmtJst(since) + ' 〜';
+      big.appendChild(tc);
+    }
     box.appendChild(big);
     var sub = el('div', 'sub num');
     if (lv.age == null) {
