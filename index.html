@@ -172,13 +172,13 @@ footer { color: var(--muted); font-size: 12px; display: flex; flex-wrap: wrap; g
   </section>
 
   <section>
-    <h2>サイクル</h2>
+    <h2>解析フェーズ</h2>
     <ol class="steps" id="steps"></ol>
   </section>
 
   <section>
-    <h2>タスク判定</h2>
-    <div class="tasks" id="tasks"></div>
+    <h2>サービス</h2>
+    <div class="tasks" id="services"></div>
   </section>
 
   <section id="notes-sec" hidden>
@@ -194,18 +194,23 @@ footer { color: var(--muted); font-size: 12px; display: flex; flex-wrap: wrap; g
   'use strict';
   var DEFAULT_GIST = '';   // 公開配信では空のまま。gist は #gist=…&user=… / ⚙設定 / localStorage で指定。
   var DEFAULT_USER = '';
-  var UPDATE_INTERVAL = 180;      // 秒（status.json に update_interval_seconds が無い場合の既定）
-  var MIN_INTERVAL = 180;
-  var MAX_INTERVAL = 3600;
-  var STOP_THRESHOLD = 900;       // 秒（status.json に stop_threshold_seconds が無い場合の既定）
-  var ORDER = ['ledger','preflight','sync','packet','agent:codex','agent:claude-code','agent:inkling','check-report','ghidra','review'];
-  var DECISION = {
-    hold: { label: '保留 hold', cls: 'warn' },
-    reuse_candidate: { label: '再利用候補', cls: 'ok' },
-    review_candidate: { label: '要レビュー候補', cls: 'info' }
+  var UPDATE_INTERVAL = 180, MIN_INTERVAL = 120, MAX_INTERVAL = 3600, STOP_THRESHOLD = 900;
+  // G12ループのフェーズ・ラベル（順序は status.json の loop.phases に従う。fallback付き）。
+  var PHASE_LABEL = {
+    baseline: 'ベースライン', disposable_copy: '使い捨てコピー', ghidra_trace: 'Ghidra静的参照',
+    evidence_validation: '証拠検証', inkling_review: 'Inklingレビュー',
+    compile_preflight: 'Ghidraコンパイル確認', disposable_analysis: '使い捨てコピー解析',
+    evidence_extraction: '証拠抽出・検証', claude_code_review: 'Claude Codeレビュー'
   };
-  var STATUS_MARK = { pending: '○', running: '▶', done: '✅', failed: '⛔', blocked: '⛔', skipped: '⤼', unknown: '？' };
-  var STATUS_LABEL = { pending: '待機', running: '実行中', done: '完了', failed: '失敗', blocked: 'ブロック', skipped: 'スキップ', unknown: '不明' };
+  var SERVICE_LABEL = { codex_cli: 'Codex CLI', claude_code_cli: 'Claude Code CLI', inkling: 'Inkling', notion: 'Notion', drive: 'Drive', github: 'GitHub' };
+  var SERVICE_STATE = {
+    process_present: { t: '起動中', c: 'ok' }, running: { t: '実行中', c: 'ok' }, review_running: { t: 'レビュー中', c: 'ok' },
+    loaded_idle: { t: '読込済み・待機', c: 'info' }, no_process: { t: '未検出', c: '' },
+    not_loaded: { t: '未ロード', c: '' }, out_of_scope: { t: '対象外', c: '' }
+  };
+  var STATUS_MARK = { pending: '○', running: '▶', done: '✅', failed: '⛔', blocked: '⛔', unknown: '？' };
+  var STATUS_LABEL = { pending: '待機', running: '実行中', done: '完了', failed: 'エラー', blocked: 'HOLD', unknown: '不明' };
+  function phaseLabel(n) { return PHASE_LABEL[n] || n; }
 
   var params = new URLSearchParams(location.search);
   // ?a=b（通常のクエリ）に加え、#a=b（ハッシュ＝ブックマークにのみ残りサーバへ送られない）も読む。
@@ -292,28 +297,24 @@ footer { color: var(--muted); font-size: 12px; display: flex; flex-wrap: wrap; g
     return Number.isFinite(s) ? s : STOP_THRESHOLD;     // 既定900
   }
   function liveness(data, now) {
-    // a. データ不可 or heartbeat 欠落/解釈不能 → ⚪不明。
     if (!data) return { icon: '⚪', label: '不明', cls: '', age: null };
     var hb = parseT(data.heartbeat_utc);
     if (hb == null) return { icon: '⚪', label: '不明', cls: '', age: null };
-    // b. 経過秒（0未満はクランプ）。閾値は status.json（config由来）から取得。
     var age = Math.max(0, (now - hb) / 1000);
-    var cyc = data.cycle || {};
-    var liveOk = 2 * updIntervalOf(data);   // 🟢窓 = 2×update_interval
-    var stop = stopThreshOf(data);          // 🟡/🔴境界 = stop_threshold
-    // c. stuck_step があれば FAILED/STOPPED（⛔）。完了・🟢より優先。偽りの「完了」を出さない。
-    if (cyc.stuck_step) return { icon: '⛔', label: '停止（' + cyc.stuck_step + 'で失敗）', cls: 'bad', age: age };
-    // d. running=false かつ finished_ok=true かつ新しい → 🏁完了。
-    if (cyc.running === false && cyc.finished_ok === true && age <= stop) return { icon: '🏁', label: '完了', cls: 'info', age: age };
-    // e. heartbeat 途絶（emitter/PC 停止）。サイクル状態に関わらず「止まっている」。
-    if (age > stop) return { icon: '🔴', label: '停止（更新途絶）', cls: 'bad', age: age };
-    // f. emitter 稼働中（heartbeat 新しい）。実際にサイクルが回っているかで分ける。
-    if (cyc.running === true) {
-      return age <= liveOk ? { icon: '🟢', label: '回転中', cls: 'ok', age: age }
-                           : { icon: '🟡', label: '停滞', cls: 'warn', age: age };
-    }
-    // g. emitter は稼働だがサイクルは実行されていない（running が null/false、情報なし）→ 待機中。
-    return { icon: '⏸', label: '待機中（サイクル停止）', cls: '', age: age };
+    var stop = stopThreshOf(data);
+    // a. 中継(emitter)のheartbeat途絶 → 監視そのものが停止（PC/定期タスク停止）。
+    if (age > stop) return { icon: '🔴', label: '監視停止（中継途絶）', cls: 'bad', age: age };
+    // b. 中継は生きているがG12状態APIに到達できない → ループ(supervisor)停止。
+    if (data.source_ok === false) return { icon: '🔴', label: 'ループ停止（API到達不可）', cls: 'bad', age: age };
+    var loop = data.loop;
+    if (!loop) return { icon: '⏸', label: '待機（情報なし）', cls: '', age: age };
+    var phases = loop.phases || [];
+    // c. 停止フェーズ(error/hold)があれば ⛔（最優先）。
+    if (loop.stuck_phase) return { icon: '⛔', label: '停止（' + phaseLabel(loop.stuck_phase) + '）', cls: 'bad', age: age };
+    // d. いずれかのフェーズ実行中 → 🟢 回転中。
+    if (phases.some(function (p) { return p.status === 'running'; })) return { icon: '🟢', label: '回転中', cls: 'ok', age: age };
+    // e. 実行中なし → 反復間の待機。
+    return { icon: '⏸', label: '待機（反復間）', cls: '', age: age };
   }
   function renderLiveness() {
     var box = $('liveness');
@@ -321,90 +322,73 @@ footer { color: var(--muted); font-size: 12px; display: flex; flex-wrap: wrap; g
     var data = state.loadedOk ? state.data : null;
     var lv = liveness(data, Date.now());
     box.setAttribute('data-state', lv.cls || 'idle');
+    var loop = data && data.loop;
     var big = el('div', 'big');
     big.appendChild(el('span', 'chip ' + lv.cls, lv.icon + ' ' + lv.label));
+    if (loop && loop.iteration != null) big.appendChild(el('span', 'chip', '反復 #' + loop.iteration));
     box.appendChild(big);
     var sub = el('div', 'sub num');
     if (lv.age != null) {
-      var hb = parseT(data.heartbeat_utc);
-      sub.textContent = '最終更新 ' + agoText(lv.age) + '（' + fmtJst(hb) + '）';
+      var bits = ['中継 ' + agoText(lv.age)];
+      if (loop && loop.updated_at_utc) { var lu = parseT(loop.updated_at_utc); if (lu != null) bits.push('ループ更新 ' + agoText(Math.max(0, (Date.now() - lu) / 1000))); }
+      if (loop && loop.state) bits.push(String(loop.state));
+      sub.textContent = bits.join(' ・ ');
     } else {
       sub.textContent = sourceKind() === 'none' ? '未設定' : state.error ? '最終更新 不明' : '最終更新 取得中';
     }
     box.appendChild(sub);
   }
-  function renderSteps(data) {
+  function renderPhases(data) {
     var ol = $('steps'); ol.textContent = '';
-    var cyc = (data && data.cycle) || {};
-    var by = {}; (cyc.steps || []).forEach(function (s) { by[s.name] = s; });
-    ORDER.forEach(function (name) {
-      var s = by[name] || { name: name, status: 'unknown' };
+    var loop = (data && data.loop) || {};
+    var phases = loop.phases || [];
+    if (!phases.length) { ol.appendChild(el('li', 'step', 'フェーズ情報なし')); return; }
+    phases.forEach(function (s) {
+      var name = s.name;
       var status = STATUS_MARK[s.status] ? s.status : 'unknown';
       var li = el('li', 'step ' + status);
       li.setAttribute('data-step', name);
-      var isInk = name === 'agent:inkling';
+      var isInk = name === 'inkling_review';
       if (isInk) li.classList.add('inkling');
-      if (cyc.current_step === name) li.classList.add('current');
-      if (cyc.stuck_step === name) li.classList.add('stuck');
+      if (loop.current_phase === name) li.classList.add('current');
+      if (loop.stuck_phase === name) li.classList.add('stuck');
       var over = status === 'running' && s.over_expected === true;
       if (over) li.classList.add('over');
       var mark = (status === 'failed' || status === 'blocked') ? '⛔' : STATUS_MARK[status];
       li.appendChild(el('div', 'mark', mark));
       var nm = el('div', 'name');
-      nm.appendChild(document.createTextNode(name + ' '));
+      nm.appendChild(document.createTextNode(phaseLabel(name) + ' '));
       nm.appendChild(el('span', 'chip ' + (status === 'done' ? 'ok' : status === 'running' ? 'info' : (status === 'failed' || status === 'blocked') ? 'bad' : ''), STATUS_LABEL[status]));
       if (over) nm.appendChild(el('span', '', ' ⚠️'));
-      if (cyc.current_step === name) nm.appendChild(el('span', 'chip info', ' 現在'));
-      if (cyc.stuck_step === name) nm.appendChild(el('span', 'chip warn', ' 停止位置'));
+      if (loop.current_phase === name) nm.appendChild(el('span', 'chip info', ' 現在'));
       li.appendChild(nm);
-      if (status === 'running') {
-        var el_s = typeof s.elapsed_seconds === 'number' ? s.elapsed_seconds : null;
+      if (status === 'running' && typeof s.elapsed_seconds === 'number') {
+        var el_s = s.elapsed_seconds;
         var exp = typeof s.expected_max_seconds === 'number' ? s.expected_max_seconds : null;
-        var txt;
-        if (el_s == null) txt = '経過 不明';
-        else if (isInk && exp != null) txt = '経過 ' + mins(el_s) + '分 ／ 想定 ' + mins(exp) + '分';
-        else txt = '経過 ' + mins(el_s) + '分' + (exp != null ? '（想定 ' + mins(exp) + '分）' : '');
-        var meta = el('div', 'meta num' + (isInk ? ' ink' : ''), txt + (over ? ' ⚠️ 想定超過' : ''));
-        li.appendChild(meta);
-        if (el_s != null && exp) {
+        var txt = (isInk && exp != null) ? '経過 ' + mins(el_s) + '分 ／ 想定 ' + mins(exp) + '分'
+                                         : '経過 ' + mins(el_s) + '分' + (exp != null ? '（想定 ' + mins(exp) + '分）' : '');
+        li.appendChild(el('div', 'meta num' + (isInk ? ' ink' : ''), txt + (over ? ' ⚠️ 想定超過' : '')));
+        if (exp) {
           var bar = el('div', 'bar' + (over ? ' over' : ''));
-          var fill = document.createElement('i');
-          fill.style.width = Math.min(100, Math.round(el_s / exp * 100)) + '%';
+          var fill = document.createElement('i'); fill.style.width = Math.min(100, Math.round(el_s / exp * 100)) + '%';
           bar.appendChild(fill);
           var wrap = el('div', 'meta'); wrap.appendChild(bar); li.appendChild(wrap);
         }
-      } else {
-        var bits = [];
-        var at = parseT(s.at_utc || s.started_utc);
-        if (at != null && status !== 'pending') bits.push(fmtJst(at));
-        if (s.detail) bits.push(s.detail);
-        if (bits.length) li.appendChild(el('div', 'meta num', bits.join(' ・ ')));
       }
       ol.appendChild(li);
     });
   }
-  function renderTasks(data) {
-    var box = $('tasks'); box.textContent = '';
-    var tasks = (data && data.tasks) || [];
-    if (!tasks.length) { box.appendChild(el('div', 'sub', 'タスク情報がありません')); return; }
-    tasks.forEach(function (t) {
-      var d = DECISION[t.decision] || { label: t.decision || '不明', cls: '' };
-      var card = el('div', 'task'); card.setAttribute('data-task', t.id);
+  function renderServices(data) {
+    var box = $('services'); box.textContent = '';
+    var svcs = (data && data.services) || [];
+    if (!svcs.length) { box.appendChild(el('div', 'sub', 'サービス情報なし')); return; }
+    svcs.forEach(function (s) {
+      var st = SERVICE_STATE[s.state] || { t: s.state || '不明', c: '' };
+      var card = el('div', 'task'); card.setAttribute('data-service', s.name);
       var top = el('div', 'top');
-      top.appendChild(el('span', 'id', t.id));
-      top.appendChild(el('span', 'chip ' + d.cls, d.label));
+      top.appendChild(el('span', 'id', SERVICE_LABEL[s.name] || s.name));
+      top.appendChild(el('span', 'chip ' + st.c, st.t));
       card.appendChild(top);
-      var r1 = el('div', 'row');
-      r1.appendChild(document.createTextNode('issues: '));
-      var iss = t.issues || [];
-      if (iss.length) {
-        var w = el('span', 'issues');
-        iss.forEach(function (i) { w.appendChild(el('span', '', i)); });
-        r1.appendChild(w);
-      } else r1.appendChild(document.createTextNode('—'));
-      card.appendChild(r1);
-      var at = parseT(t.at_utc);
-      card.appendChild(el('div', 'row num', 'last_state: ' + (t.last_state || '—') + (at != null ? ' ・ ' + fmtJst(at) : '')));
       box.appendChild(card);
     });
   }
@@ -422,8 +406,8 @@ footer { color: var(--muted); font-size: 12px; display: flex; flex-wrap: wrap; g
   function render() {
     var d = state.loadedOk ? state.data : (state.data || null);
     renderLiveness();
-    renderSteps(d);
-    renderTasks(d);
+    renderPhases(d);
+    renderServices(d);
     renderNotes(d);
     var f = state.fetchedAt ? '取得 ' + fmtJst(state.fetchedAt) + ' ・ ' : '';
     var foot = $('foot'); foot.textContent = '';
