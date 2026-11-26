@@ -355,6 +355,30 @@ footer { color: var(--muted); font-size: 12px; display: flex; flex-wrap: wrap; g
     if (lane) { var i = laneInfo(lane.state); return { icon: i.icon, label: i.label, cls: i.cls, age: age }; }
     return { icon: '⏸', label: '待機（情報なし）', cls: '', age: age };
   }
+  // レビュー診断の許可リスト（中継側と同じ。多層防御）。
+  var reviewMetricIntegerLimits = { prompt_tokens: 100000000, completion_tokens: 100000000, response_bytes: 8000000 };
+  var reviewMetricEnums = {
+    finish_reason: ['stop', 'length', 'content_filter', 'unknown'],
+    response_shape: ['non_object', 'invalid_choices', 'invalid_choice', 'invalid_message', 'missing_content', 'non_text_content', 'text_content'],
+    parser_failure_code: ['COMPLETION_PARSE_FAILED', 'INVALID_USAGE', 'INVALID_CONTENT_UTF8', 'EMPTY_CONTENT', 'UNEXPECTED_FINISH_REASON'],
+    request_outcome: ['HOLD', 'FAILED', 'INVALID_RESPONSE', 'PIPELINE_UNAVAILABLE'],
+    failure_code: ['REVIEW_REQUEST_FAILED', 'REVIEW_RESPONSE_INVALID', 'REVIEW_OUTPUT_TOKEN_LIMIT', 'REVIEW_RESPONSE_TOO_LARGE', 'REVIEW_INPUT_LIMIT', 'REVIEW_PIPELINE_UNAVAILABLE', 'REVIEW_OUTCOME_UNRECORDED', 'REVIEW_CANCELLATION_UNVERIFIED', 'REVIEW_TIMEOUT', 'REVIEW_GENERATION_ACTIVE_OR_UNVERIFIED', 'REVIEW_AUTH_ERROR', 'REVIEW_CONFIG_ERROR', 'REVIEW_QUOTA_EXCEEDED', 'REVIEW_RATE_LIMIT', 'REVIEW_HTTP_ERROR', 'REVIEW_LOCAL_CONNECTION_FAILED', 'REVIEW_LOCAL_TRANSPORT_FAILED', 'REVIEW_INTERNAL_ERROR', 'REVIEW_LOCAL_SDK_FAILED']
+  };
+  function renderReviewMetrics(box, metrics) {
+    if (!metrics || typeof metrics !== 'object' || Array.isArray(metrics)) return;
+    var bits = [];
+    var elapsed = metrics.elapsed_seconds;
+    if (Number.isFinite(elapsed) && elapsed >= 0 && elapsed <= 86400) bits.push('elapsed_seconds ' + elapsed);
+    Object.keys(reviewMetricIntegerLimits).forEach(function (key) {
+      var value = metrics[key];
+      if (Number.isInteger(value) && value >= 0 && value <= reviewMetricIntegerLimits[key]) bits.push(key + ' ' + value);
+    });
+    Object.keys(reviewMetricEnums).forEach(function (key) {
+      var value = metrics[key];
+      if (reviewMetricEnums[key].indexOf(value) !== -1) bits.push(key + ' ' + value);
+    });
+    if (bits.length) box.appendChild(el('div', 'sub num', 'レビュー診断: ' + bits.join(' ・ ')));
+  }
   function renderLiveness() {
     var box = $('liveness');
     box.textContent = '';
@@ -383,6 +407,7 @@ footer { color: var(--muted); font-size: 12px; display: flex; flex-wrap: wrap; g
       if (activeView) {
         if (loop.updated_at_utc) { var lu = parseT(loop.updated_at_utc); if (lu != null) bits.push('ループ更新 ' + agoText(Math.max(0, (Date.now() - lu) / 1000))); }
         if (loop.state) bits.push(String(loop.state));
+        if (loop.reason === 'REVIEW_RESPONSE_INVALID') bits.push(loop.reason);
       } else {
         var lane = laneRow(data, sel);
         if (lane && lane.reason) bits.push(String(lane.reason));
@@ -390,6 +415,7 @@ footer { color: var(--muted); font-size: 12px; display: flex; flex-wrap: wrap; g
       sub.textContent = bits.join(' ・ ');
     }
     box.appendChild(sub);
+    if (activeView) renderReviewMetrics(box, loop.review_metrics);
   }
   function renderLanes(data) {
     var sec = $('lanes-sec'), box = $('lanes'); box.textContent = '';
