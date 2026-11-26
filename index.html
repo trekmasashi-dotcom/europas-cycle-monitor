@@ -1,0 +1,444 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>解析サイクル監視</title>
+<style>
+/* Layout: single column status board. Top = liveness chip, then cycle ladder (10 steps), tasks, notes. */
+:root {
+  --bg: #f4f6f8;
+  --surface: #ffffff;
+  --fg: #16202a;
+  --muted: #5b6875;
+  --line: #d9e0e6;
+  --accent: #0b6e8a;
+  --accent-soft: #dff1f6;
+  --ok: #1a7f4b;       --ok-soft: #dff3e8;
+  --warn: #8a5a00;     --warn-soft: #fbefcf;
+  --bad: #b3261e;      --bad-soft: #fbe3e1;
+  --idle: #5b6875;     --idle-soft: #e8ecef;
+  --font: -apple-system, BlinkMacSystemFont, "Hiragino Kaku Gothic ProN", "Hiragino Sans", "Noto Sans JP", "Yu Gothic UI", Meiryo, system-ui, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0f1519; --surface: #172028; --fg: #e6edf2; --muted: #9aa8b4; --line: #2a3742;
+    --accent: #5bc0de; --accent-soft: #14323d;
+    --ok: #55d08a; --ok-soft: #123324;
+    --warn: #f0b84a; --warn-soft: #3a2e10;
+    --bad: #ff8a80; --bad-soft: #3d1a18;
+    --idle: #9aa8b4; --idle-soft: #232d36;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0f1519; --surface: #172028; --fg: #e6edf2; --muted: #9aa8b4; --line: #2a3742;
+  --accent: #5bc0de; --accent-soft: #14323d;
+  --ok: #55d08a; --ok-soft: #123324;
+  --warn: #f0b84a; --warn-soft: #3a2e10;
+  --bad: #ff8a80; --bad-soft: #3d1a18;
+  --idle: #9aa8b4; --idle-soft: #232d36;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; background: var(--bg); color: var(--fg);
+  font-family: var(--font); font-size: 15px; line-height: 1.55;
+  padding-block: 16px 32px;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+}
+main { max-width: 640px; margin: 0 auto; display: flex; flex-direction: column; gap: 20px; }
+h1 { font-size: 17px; margin: 0; font-weight: 700; }
+h2 { font-size: 13px; margin: 0 0 8px; color: var(--muted); font-weight: 700; letter-spacing: .06em; }
+.sub { color: var(--muted); font-size: 13px; }
+.num { font-variant-numeric: tabular-nums; }
+.chip {
+  display: inline-flex; align-items: center; gap: 6px; padding: 2px 10px; border-radius: 999px;
+  font-size: 13px; font-weight: 700; background: var(--idle-soft); color: var(--idle); white-space: nowrap;
+}
+.chip.ok { background: var(--ok-soft); color: var(--ok); }
+.chip.warn { background: var(--warn-soft); color: var(--warn); }
+.chip.bad { background: var(--bad-soft); color: var(--bad); }
+.chip.info { background: var(--accent-soft); color: var(--accent); }
+#liveness { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; display: flex; flex-direction: column; gap: 6px; }
+#liveness .big { font-size: 22px; font-weight: 800; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.msg { background: var(--warn-soft); color: var(--warn); border-radius: 8px; padding: 10px 12px; font-size: 14px; }
+ol.steps { list-style: none; margin: 0; padding: 0; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+.step { display: grid; grid-template-columns: 28px minmax(0, 1fr); gap: 4px 8px; padding: 10px 14px; border-top: 1px solid var(--line); align-items: start; }
+.step:first-child { border-top: 0; }
+.step .mark { font-size: 16px; text-align: center; line-height: 1.5; }
+.step .name { font-family: var(--mono); font-size: 14px; overflow-wrap: anywhere; }
+.step .meta { grid-column: 2; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
+.step.pending { opacity: .55; }
+.step.current { background: var(--accent-soft); box-shadow: inset 4px 0 0 var(--accent); }
+.step.failed, .step.blocked { background: var(--bad-soft); box-shadow: inset 4px 0 0 var(--bad); }
+.step.stuck { box-shadow: inset 4px 0 0 var(--warn); }
+.step.over .meta { color: var(--warn); font-weight: 700; }
+.step.inkling .name { font-weight: 800; }
+.step.inkling .meta.ink { font-size: 15px; color: var(--fg); font-weight: 700; }
+.step.inkling.over .meta.ink { color: var(--warn); }
+.bar { height: 6px; border-radius: 3px; background: var(--idle-soft); overflow: hidden; margin-top: 4px; }
+.bar > i { display: block; height: 100%; background: var(--accent); }
+.bar.over > i { background: var(--warn); }
+.tasks { display: flex; flex-direction: column; gap: 8px; }
+.task { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; display: grid; gap: 4px; }
+.task .top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; }
+.task .id { font-family: var(--mono); font-size: 14px; font-weight: 700; overflow-wrap: anywhere; min-width: 0; }
+.task .row { font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
+.issues { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+.issues span { font-family: var(--mono); font-size: 12px; background: var(--idle-soft); color: var(--fg); padding: 0 6px; border-radius: 4px; }
+ul.notes { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px; }
+ul.notes li { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; font-size: 14px; overflow-wrap: anywhere; }
+footer { color: var(--muted); font-size: 12px; display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+#gear { background: none; border: 0; color: var(--accent); font: inherit; cursor: pointer; padding: 0; text-decoration: underline; }
+.setup-card { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; }
+.setup-lead { font-size: 14px; }
+.setup-row { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); }
+.setup-row input { font: inherit; font-size: 15px; color: var(--fg); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; width: 100%; }
+.setup-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.setup-actions button { font: inherit; font-weight: 700; font-size: 14px; color: #fff; background: var(--accent); border: 0; border-radius: 8px; padding: 9px 16px; cursor: pointer; }
+.setup-actions button.ghost { background: none; color: var(--muted); border: 1px solid var(--line); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>解析サイクル監視</h1>
+    <div class="sub">読み取り専用・AI呼び出しなし。静的ページがJSONを取得するだけです。</div>
+  </header>
+
+  <section id="liveness" aria-live="polite"><div class="big"><span class="chip">⚪ 読み込み中</span></div></section>
+  <div id="error" class="msg" hidden></div>
+
+  <section id="setup" hidden>
+    <div class="setup-card">
+      <div class="setup-lead">自宅PCで作成した<strong>秘密GistのID</strong>（またはGist URL）を入力して保存してください。次回以降この端末では自動で読み込みます。</div>
+      <label class="setup-row"><span>Gist ID / URL</span><input id="in-gist" type="text" inputmode="url" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="例: 1a2b3c… または https://gist.github.com/USER/ID"></label>
+      <label class="setup-row"><span>ユーザー名（任意）</span><input id="in-user" type="text" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="例: your-github-id"></label>
+      <div class="setup-actions"><button id="save-gist" type="button">保存して読み込む</button><button id="clear-gist" type="button" class="ghost" hidden>設定を消去</button></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>サイクル</h2>
+    <ol class="steps" id="steps"></ol>
+  </section>
+
+  <section>
+    <h2>タスク判定</h2>
+    <div class="tasks" id="tasks"></div>
+  </section>
+
+  <section id="notes-sec" hidden>
+    <h2>メモ</h2>
+    <ul class="notes" id="notes"></ul>
+  </section>
+
+  <footer id="foot"></footer>
+</main>
+
+<script>
+(function () {
+  'use strict';
+  var DEFAULT_GIST = '';   // 公開配信では空のまま。gist は #gist=…&user=… / ⚙設定 / localStorage で指定。
+  var DEFAULT_USER = '';
+  var UPDATE_INTERVAL = 180;      // 秒（status.json に update_interval_seconds が無い場合の既定）
+  var MIN_INTERVAL = 180;
+  var MAX_INTERVAL = 3600;
+  var STOP_THRESHOLD = 900;       // 秒（status.json に stop_threshold_seconds が無い場合の既定）
+  var ORDER = ['ledger','preflight','sync','packet','agent:codex','agent:claude-code','agent:inkling','check-report','ghidra','review'];
+  var DECISION = {
+    hold: { label: '保留 hold', cls: 'warn' },
+    reuse_candidate: { label: '再利用候補', cls: 'ok' },
+    review_candidate: { label: '要レビュー候補', cls: 'info' }
+  };
+  var STATUS_MARK = { pending: '○', running: '▶', done: '✅', failed: '⛔', blocked: '⛔', skipped: '⤼', unknown: '？' };
+  var STATUS_LABEL = { pending: '待機', running: '実行中', done: '完了', failed: '失敗', blocked: 'ブロック', skipped: 'スキップ', unknown: '不明' };
+
+  var params = new URLSearchParams(location.search);
+  // ?a=b（通常のクエリ）に加え、#a=b（ハッシュ＝ブックマークにのみ残りサーバへ送られない）も読む。
+  var hashParams = new URLSearchParams((location.hash || '').replace(/^#/, ''));
+  function qp(k) { return params.get(k) || hashParams.get(k) || ''; }
+  var $ = function (id) { return document.getElementById(id); };
+  var state = { data: null, loadedOk: false, fetchedAt: null, error: null };
+
+  // 設定の保存先（この端末のブラウザのみ。共有も同期もされない）。
+  function lsGet(k) { try { return localStorage.getItem('eca.' + k) || ''; } catch (e) { return ''; } }
+  function lsSet(k, v) { try { localStorage.setItem('eca.' + k, v); } catch (e) {} }
+  function lsDel(k) { try { localStorage.removeItem('eca.' + k); } catch (e) {} }
+  // 貼り付けられたGist URLからID/ユーザーを抽出（https://gist.github.com/USER/ID 等）。
+  function parseGist(raw) {
+    var v = (raw || '').trim();
+    var out = { id: '', user: '' };
+    if (!v) return out;
+    var m = v.match(/gist\.github(?:usercontent)?\.com\/([^\/\s?#]+)(?:\/([0-9a-fA-F]+))?/);
+    if (m) { if (m[2]) { out.user = m[1]; out.id = m[2]; } else { out.id = m[1]; } return out; }
+    var id = v.match(/[0-9a-fA-F]{20,}/);
+    if (id) out.id = id[0]; else out.id = v.replace(/[^0-9a-zA-Z]/g, '');
+    return out;
+  }
+  // 優先順位: ?src → ?gist/#gist → localStorage → 既定定数。
+  function gistId() { return qp('gist') || lsGet('gist') || DEFAULT_GIST; }
+  function gistUser() { return qp('user') || lsGet('user') || DEFAULT_USER; }
+  // ハッシュ/クエリで渡された gist は、次回以降この端末で使えるよう保存する。
+  (function persistFromUrl() {
+    var g = qp('gist'); if (g) { lsSet('gist', g); var u = qp('user'); if (u) lsSet('user', u); }
+  })();
+
+  function el(tag, cls, text) {
+    var e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text != null) e.textContent = text;
+    return e;
+  }
+  function parseT(s) { var t = s ? Date.parse(s) : NaN; return isNaN(t) ? null : t; }
+  var jst = new Intl.DateTimeFormat('ja-JP', { timeZone: 'Asia/Tokyo', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
+  function fmtJst(ms) { return jst.format(new Date(ms)) + ' JST'; }
+  function agoText(sec) {
+    if (sec < 60) return 'たった今';
+    var m = Math.floor(sec / 60);
+    if (m < 120) return m + '分前';
+    return Math.floor(m / 60) + '時間' + (m % 60) + '分前';
+  }
+  function mins(sec) { return Math.round(sec / 60); }
+
+  // ---------- data source ----------
+  function sourceKind() {
+    if (qp('src')) return 'src';
+    if (gistId()) return 'gist';
+    return 'none';
+  }
+  async function getJson(url, opts) {
+    var r = await fetch(url, Object.assign({ cache: 'no-store' }, opts || {}));
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    return r;
+  }
+  async function loadStatus() {
+    var kind = sourceKind();
+    if (kind === 'src') return (await getJson(qp('src'))).json();
+    var id = gistId();
+    var user = gistUser();
+    try {
+      var g = await (await getJson('https://api.github.com/gists/' + encodeURIComponent(id), { headers: { Accept: 'application/vnd.github+json' } })).json();
+      var f = g.files && g.files['status.json'];
+      if (!f) throw new Error('status.json がgistにありません');
+      if (f.truncated && f.raw_url) return (await getJson(f.raw_url)).json();
+      return JSON.parse(f.content);
+    } catch (e1) {
+      if (!user) throw e1;
+      return (await getJson('https://gist.githubusercontent.com/' + encodeURIComponent(user) + '/' + encodeURIComponent(id) + '/raw/status.json')).json();
+    }
+  }
+
+  // ---------- rendering ----------
+  function updIntervalOf(data) {
+    var u = data && data.update_interval_seconds;
+    return Number.isFinite(u) ? u : UPDATE_INTERVAL;   // 既定180
+  }
+  function stopThreshOf(data) {
+    var s = data && data.stop_threshold_seconds;
+    return Number.isFinite(s) ? s : STOP_THRESHOLD;     // 既定900
+  }
+  function liveness(data, now) {
+    // a. データ不可 or heartbeat 欠落/解釈不能 → ⚪不明。
+    if (!data) return { icon: '⚪', label: '不明', cls: '', age: null };
+    var hb = parseT(data.heartbeat_utc);
+    if (hb == null) return { icon: '⚪', label: '不明', cls: '', age: null };
+    // b. 経過秒（0未満はクランプ）。閾値は status.json（config由来）から取得。
+    var age = Math.max(0, (now - hb) / 1000);
+    var cyc = data.cycle || {};
+    var liveOk = 2 * updIntervalOf(data);   // 🟢窓 = 2×update_interval
+    var stop = stopThreshOf(data);          // 🟡/🔴境界 = stop_threshold
+    // c. stuck_step があれば FAILED/STOPPED（⛔）。完了・🟢より優先。偽りの「完了」を出さない。
+    if (cyc.stuck_step) return { icon: '⛔', label: '停止（' + cyc.stuck_step + 'で失敗）', cls: 'bad', age: age };
+    // d. running=false かつ finished_ok=true かつ新しい → 🏁完了。
+    if (cyc.running === false && cyc.finished_ok === true && age <= stop) return { icon: '🏁', label: '完了', cls: 'info', age: age };
+    // e. heartbeat 途絶（emitter/PC 停止）。サイクル状態に関わらず「止まっている」。
+    if (age > stop) return { icon: '🔴', label: '停止（更新途絶）', cls: 'bad', age: age };
+    // f. emitter 稼働中（heartbeat 新しい）。実際にサイクルが回っているかで分ける。
+    if (cyc.running === true) {
+      return age <= liveOk ? { icon: '🟢', label: '回転中', cls: 'ok', age: age }
+                           : { icon: '🟡', label: '停滞', cls: 'warn', age: age };
+    }
+    // g. emitter は稼働だがサイクルは実行されていない（running が null/false、情報なし）→ 待機中。
+    return { icon: '⏸', label: '待機中（サイクル停止）', cls: '', age: age };
+  }
+  function renderLiveness() {
+    var box = $('liveness');
+    box.textContent = '';
+    var data = state.loadedOk ? state.data : null;
+    var lv = liveness(data, Date.now());
+    var big = el('div', 'big');
+    big.appendChild(el('span', 'chip ' + lv.cls, lv.icon + ' ' + lv.label));
+    box.appendChild(big);
+    var sub = el('div', 'sub num');
+    if (lv.age != null) {
+      var hb = parseT(data.heartbeat_utc);
+      sub.textContent = '最終更新 ' + agoText(lv.age) + '（' + fmtJst(hb) + '）';
+    } else {
+      sub.textContent = sourceKind() === 'none' ? '未設定' : state.error ? '最終更新 不明' : '最終更新 取得中';
+    }
+    box.appendChild(sub);
+  }
+  function renderSteps(data) {
+    var ol = $('steps'); ol.textContent = '';
+    var cyc = (data && data.cycle) || {};
+    var by = {}; (cyc.steps || []).forEach(function (s) { by[s.name] = s; });
+    ORDER.forEach(function (name) {
+      var s = by[name] || { name: name, status: 'unknown' };
+      var status = STATUS_MARK[s.status] ? s.status : 'unknown';
+      var li = el('li', 'step ' + status);
+      li.setAttribute('data-step', name);
+      var isInk = name === 'agent:inkling';
+      if (isInk) li.classList.add('inkling');
+      if (cyc.current_step === name) li.classList.add('current');
+      if (cyc.stuck_step === name) li.classList.add('stuck');
+      var over = status === 'running' && s.over_expected === true;
+      if (over) li.classList.add('over');
+      var mark = (status === 'failed' || status === 'blocked') ? '⛔' : STATUS_MARK[status];
+      li.appendChild(el('div', 'mark', mark));
+      var nm = el('div', 'name');
+      nm.appendChild(document.createTextNode(name + ' '));
+      nm.appendChild(el('span', 'chip ' + (status === 'done' ? 'ok' : status === 'running' ? 'info' : (status === 'failed' || status === 'blocked') ? 'bad' : ''), STATUS_LABEL[status]));
+      if (over) nm.appendChild(el('span', '', ' ⚠️'));
+      if (cyc.current_step === name) nm.appendChild(el('span', 'chip info', ' 現在'));
+      if (cyc.stuck_step === name) nm.appendChild(el('span', 'chip warn', ' 停止位置'));
+      li.appendChild(nm);
+      if (status === 'running') {
+        var el_s = typeof s.elapsed_seconds === 'number' ? s.elapsed_seconds : null;
+        var exp = typeof s.expected_max_seconds === 'number' ? s.expected_max_seconds : null;
+        var txt;
+        if (el_s == null) txt = '経過 不明';
+        else if (isInk && exp != null) txt = '経過 ' + mins(el_s) + '分 ／ 想定 ' + mins(exp) + '分';
+        else txt = '経過 ' + mins(el_s) + '分' + (exp != null ? '（想定 ' + mins(exp) + '分）' : '');
+        var meta = el('div', 'meta num' + (isInk ? ' ink' : ''), txt + (over ? ' ⚠️ 想定超過' : ''));
+        li.appendChild(meta);
+        if (el_s != null && exp) {
+          var bar = el('div', 'bar' + (over ? ' over' : ''));
+          var fill = document.createElement('i');
+          fill.style.width = Math.min(100, Math.round(el_s / exp * 100)) + '%';
+          bar.appendChild(fill);
+          var wrap = el('div', 'meta'); wrap.appendChild(bar); li.appendChild(wrap);
+        }
+      } else {
+        var bits = [];
+        var at = parseT(s.at_utc || s.started_utc);
+        if (at != null && status !== 'pending') bits.push(fmtJst(at));
+        if (s.detail) bits.push(s.detail);
+        if (bits.length) li.appendChild(el('div', 'meta num', bits.join(' ・ ')));
+      }
+      ol.appendChild(li);
+    });
+  }
+  function renderTasks(data) {
+    var box = $('tasks'); box.textContent = '';
+    var tasks = (data && data.tasks) || [];
+    if (!tasks.length) { box.appendChild(el('div', 'sub', 'タスク情報がありません')); return; }
+    tasks.forEach(function (t) {
+      var d = DECISION[t.decision] || { label: t.decision || '不明', cls: '' };
+      var card = el('div', 'task'); card.setAttribute('data-task', t.id);
+      var top = el('div', 'top');
+      top.appendChild(el('span', 'id', t.id));
+      top.appendChild(el('span', 'chip ' + d.cls, d.label));
+      card.appendChild(top);
+      var r1 = el('div', 'row');
+      r1.appendChild(document.createTextNode('issues: '));
+      var iss = t.issues || [];
+      if (iss.length) {
+        var w = el('span', 'issues');
+        iss.forEach(function (i) { w.appendChild(el('span', '', i)); });
+        r1.appendChild(w);
+      } else r1.appendChild(document.createTextNode('—'));
+      card.appendChild(r1);
+      var at = parseT(t.at_utc);
+      card.appendChild(el('div', 'row num', 'last_state: ' + (t.last_state || '—') + (at != null ? ' ・ ' + fmtJst(at) : '')));
+      box.appendChild(card);
+    });
+  }
+  function renderNotes(data) {
+    var notes = (data && data.notes) || [];
+    $('notes-sec').hidden = !notes.length;
+    var ul = $('notes'); ul.textContent = '';
+    notes.forEach(function (n) { ul.appendChild(el('li', '', String(n))); });
+  }
+  function showError(msg) {
+    var e = $('error');
+    e.hidden = !msg;
+    e.textContent = msg || '';
+  }
+  function render() {
+    var d = state.loadedOk ? state.data : (state.data || null);
+    renderLiveness();
+    renderSteps(d);
+    renderTasks(d);
+    renderNotes(d);
+    var f = state.fetchedAt ? '取得 ' + fmtJst(state.fetchedAt) + ' ・ ' : '';
+    var foot = $('foot'); foot.textContent = '';
+    foot.appendChild(el('span', '', f + intervalSec() + '秒ごとに自動更新'));
+    var gear = el('button', '', '⚙ Gist設定'); gear.id = 'gear'; gear.type = 'button';
+    gear.addEventListener('click', function () { showSetup($('setup').hidden); });
+    foot.appendChild(gear);
+  }
+  function intervalSec() {
+    var u = state.data && state.data.update_interval_seconds;
+    var v = Number.isFinite(u) ? u : UPDATE_INTERVAL;
+    return Math.min(MAX_INTERVAL, Math.max(MIN_INTERVAL, v));
+  }
+
+  // ---------- loop ----------
+  function showSetup(on) {
+    $('setup').hidden = !on;
+    if (on) {
+      $('in-gist').value = lsGet('gist') || '';
+      $('in-user').value = lsGet('user') || '';
+      $('clear-gist').hidden = !(lsGet('gist'));
+    }
+  }
+  async function refresh() {
+    if (sourceKind() === 'none') {
+      state.loadedOk = false;
+      showError('');
+      showSetup(true);
+      render();
+      return;
+    }
+    showSetup(false);
+    try {
+      var data = await loadStatus();
+      if (!data || typeof data !== 'object') throw new Error('status.json の形式が不正です');
+      state.data = data; state.loadedOk = true; state.error = null; state.fetchedAt = Date.now();
+      showError('');
+    } catch (e) {
+      state.loadedOk = false; state.error = e;
+      showError('status.json を読み込めません（' + (e && e.message ? e.message : e) + '）。直前の表示は古い可能性があります。');
+    }
+    render();
+  }
+  function scheduleRefresh() {
+    setTimeout(function () { refresh().then(scheduleRefresh, scheduleRefresh); }, intervalSec() * 1000);
+  }
+  // 設定フォームの操作（保存／消去）。
+  $('save-gist').addEventListener('click', function () {
+    var g = parseGist($('in-gist').value);
+    if (!g.id) { $('in-gist').focus(); return; }
+    lsSet('gist', g.id);
+    var u = ($('in-user').value || '').trim() || g.user;
+    if (u) lsSet('user', u); else lsDel('user');
+    showSetup(false);
+    refresh();
+  });
+  $('clear-gist').addEventListener('click', function () {
+    lsDel('gist'); lsDel('user');
+    $('in-gist').value = ''; $('in-user').value = '';
+    refresh();
+  });
+
+  refresh().then(scheduleRefresh, scheduleRefresh);
+  setInterval(renderLiveness, 30000);   // 再取得なしで「N分前」と色だけ更新
+})();
+</script>
+</body>
+</html>
