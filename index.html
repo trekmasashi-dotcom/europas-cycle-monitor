@@ -220,7 +220,7 @@ footer { color: var(--muted); font-size: 12px; display: flex; flex-wrap: wrap; g
   var SERVICE_STATE = {
     process_present: { t: '起動中', c: 'ok' }, running: { t: '実行中', c: 'ok' }, review_running: { t: 'レビュー中', c: 'ok' },
     loaded_idle: { t: '読込済み・待機', c: 'info' }, no_process: { t: '待機', c: '' },
-    not_loaded: { t: '未ロード', c: '' }, out_of_scope: { t: '対象外', c: '' }
+    not_loaded: { t: '未ロード', c: '' }, out_of_scope: { t: '対象外', c: '' }, hold: { t: '保留', c: 'warn' }
   };
   var STATUS_MARK = { pending: '○', running: '▶', done: '✅', failed: '⛔', blocked: '⛔', unknown: '？' };
   var STATUS_LABEL = { pending: '待機', running: '実行中', done: '完了', failed: 'エラー', blocked: 'HOLD', unknown: '不明' };
@@ -229,6 +229,7 @@ footer { color: var(--muted); font-size: 12px; display: flex; flex-wrap: wrap; g
   var LANE_STATE = {
     RUNNING_ANALYSIS: { icon: '🟢', cls: 'ok', label: '解析中' }, RUNNING_REVIEW: { icon: '🟢', cls: 'ok', label: 'レビュー中' },
     STARTED: { icon: '🟢', cls: 'ok', label: '開始' }, QUEUED: { icon: '⏳', cls: 'info', label: '待機列' },
+    PENDING: { icon: '⏳', cls: 'info', label: '保留中' }, OPEN: { icon: '⏸', cls: '', label: '進行可' },
     WAITING_FOR_INPUT: { icon: '⏸', cls: '', label: '入力待ち' }, REVIEW_PENDING: { icon: '⏳', cls: 'info', label: 'レビュー待ち' },
     BLOCKED: { icon: '⛔', cls: 'bad', label: 'ブロック' }, HOLD: { icon: '✋', cls: 'warn', label: 'HOLD' },
     EXHAUSTED: { icon: '🚫', cls: 'warn', label: '打切り' }, COMPLETE: { icon: '🏁', cls: 'info', label: '完了' },
@@ -379,6 +380,14 @@ footer { color: var(--muted); font-size: 12px; display: flex; flex-wrap: wrap; g
     });
     if (bits.length) box.appendChild(el('div', 'sub num', 'レビュー診断: ' + bits.join(' ・ ')));
   }
+  function renderFailureIncident(box, incident) {
+    if (!incident || typeof incident !== 'object' || Array.isArray(incident)) return;
+    var head = incident.code ? ('原因調査: ' + incident.code) : '原因調査';
+    if (incident.retry_policy === 'NO_AUTOMATIC_RETRY') head += '（自動再試行なし）';
+    box.appendChild(el('div', 'sub', head));
+    if (incident.cause) box.appendChild(el('div', 'sub', '原因: ' + incident.cause));
+    if (incident.countermeasure) box.appendChild(el('div', 'sub', '対策: ' + incident.countermeasure));
+  }
   function renderLiveness() {
     var box = $('liveness');
     box.textContent = '';
@@ -407,7 +416,7 @@ footer { color: var(--muted); font-size: 12px; display: flex; flex-wrap: wrap; g
       if (activeView) {
         if (loop.updated_at_utc) { var lu = parseT(loop.updated_at_utc); if (lu != null) bits.push('ループ更新 ' + agoText(Math.max(0, (Date.now() - lu) / 1000))); }
         if (loop.state) bits.push(String(loop.state));
-        if (loop.reason === 'REVIEW_RESPONSE_INVALID') bits.push(loop.reason);
+        if (loop.reason && loop.reason !== loop.state) bits.push(String(loop.reason));
       } else {
         var lane = laneRow(data, sel);
         if (lane && lane.reason) bits.push(String(lane.reason));
@@ -416,6 +425,7 @@ footer { color: var(--muted); font-size: 12px; display: flex; flex-wrap: wrap; g
     }
     box.appendChild(sub);
     if (activeView) renderReviewMetrics(box, loop.review_metrics);
+    if (activeView && loop.failure_incident) renderFailureIncident(box, loop.failure_incident);
   }
   function renderLanes(data) {
     var sec = $('lanes-sec'), box = $('lanes'); box.textContent = '';
@@ -443,9 +453,12 @@ footer { color: var(--muted); font-size: 12px; display: flex; flex-wrap: wrap; g
     if (!(data && sel === data.active_lane && loop && (loop.phases || []).length)) {
       var lane = laneRow(data, sel);
       note.hidden = false;
-      note.textContent = lane
-        ? ('このレーン（' + lane.label + '）は現在「' + laneInfo(lane.state).label + '」。詳細フェーズは稼働中レーンのみ表示されます。')
-        : '稼働中の解析レーンはありません。';
+      if (lane) {
+        note.textContent = 'このレーン（' + lane.label + '）は現在「' + laneInfo(lane.state).label + '」。'
+          + (lane.next_task ? '次: ' + lane.next_task : '詳細フェーズは稼働中レーンのみ表示されます。');
+      } else {
+        note.textContent = '稼働中の解析レーンはありません。';
+      }
       return;
     }
     note.hidden = true;
